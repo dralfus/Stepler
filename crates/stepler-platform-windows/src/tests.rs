@@ -2705,3 +2705,150 @@ fn send_input_marks_navigation_keys_as_extended() {
         );
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn uia_apply_preflight_reports_each_failed_guard_before_writing() {
+    // Run the real production guards and output parser with synthetic UIA objects.
+    // No desktop focus or keyboard input is changed.
+    let guards = UIA_APPLY_SCRIPT
+        .split_once("$element = Find-ElementByRuntimeId $env:STEPLER_UIA_RUNTIME_ID")
+        .unwrap()
+        .1;
+    let prefix = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$case = $env:STEPLER_TEST_UIA_CASE
+$element = if ($case -eq 'missing') { $null } else { [pscustomobject]@{} }
+function Runtime-Id($e) { if ($case -eq 'identity') { 'changed' } else { 'expected' } }
+function ConvertFrom-B64($value) { [System.Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($value)) }
+function ConvertTo-B64($value) { [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($value)) }
+function Get-Pattern($e, $pattern) {
+    if ($case -eq 'pattern' -or $pattern -eq [System.Windows.Automation.TextPattern]::Pattern) { return $null }
+    $value = [pscustomobject]@{ Current = [pscustomobject]@{ IsReadOnly = ($case -eq 'readonly'); Value = $(if ($case -eq 'text') { 'PRIVATE ACTUAL' } else { 'PRIVATE EXPECTED' }) } }
+    $value | Add-Member -MemberType ScriptMethod -Name SetValue -Value {
+        param($replacement)
+        if ($case -eq 'write') { throw 'PRIVATE WRITE EXCEPTION' }
+        if ($case -ne 'success') { throw 'UNEXPECTED_WRITE' }
+        $this.Current.Value = $replacement
+    }
+    return $value
+}
+"#;
+    let script = format!("{prefix}\n{guards}");
+    let mut context = TextContext::new("PRIVATE EXPECTED");
+    context.control_id = "uia:expected:hwnd:1".into();
+    context.window_id = "hwnd:1".into();
+    let plan = ReplacementPlan {
+        range: TextRange::new(0, context.text_snapshot.len()),
+        expected_before_text: context.text_snapshot.clone(),
+        replacement_text: "PRIVATE REPLACEMENT".into(),
+        reason: "test".into(),
+        confidence: 1.0,
+    };
+    for (case, reason) in [
+        ("missing", "uia_apply_element_missing"),
+        ("identity", "uia_apply_runtime_id_changed"),
+        ("pattern", "uia_apply_value_pattern_unavailable"),
+        ("readonly", "uia_apply_read_only"),
+        ("text", "uia_apply_text_changed"),
+        ("write", "uia_apply_write_failed"),
+        ("success", "none"),
+    ] {
+        let mut logs = Vec::new();
+        let result = apply_uia_text_replacement_with_runner(
+            &context,
+            &plan,
+            MethodId::UiAutomationEditableText,
+            |production_script, env| {
+                assert_eq!(production_script, UIA_APPLY_SCRIPT);
+                let mut env = env.to_vec();
+                env.push(("STEPLER_TEST_UIA_CASE", case.into()));
+                let output = run_powershell_script(&script, &env)?;
+                if case != "success" {
+                    let fields = parse_key_value_lines(&output);
+                    assert_eq!(
+                        fields.get("error").map(String::as_str),
+                        Some(reason),
+                        "case={case}"
+                    );
+                    assert!(!output.contains("PRIVATE"));
+                }
+                Ok(output)
+            },
+            |message| logs.push(message.to_owned()),
+        );
+        if case == "success" {
+            assert_eq!(
+                result.unwrap().actual_after_text.as_deref(),
+                Some("PRIVATE REPLACEMENT")
+            );
+            assert!(logs.is_empty());
+        } else {
+            assert_eq!(
+                result,
+                Err(if case == "write" {
+                    PlatformError::ReplacementUnavailable
+                } else {
+                    PlatformError::PreflightFailed
+                }),
+                "case={case}"
+            );
+            assert_eq!(logs.len(), 1);
+            assert!(logs[0].contains(&format!(
+                "method=uia_editable_text outcome=failed reason={reason}"
+            )));
+            assert!(!logs[0].contains("PRIVATE"));
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn uia_apply_local_and_execution_failures_are_distinct_and_private() {
+    let mut context = TextContext::new("PRIVATE EXPECTED");
+    context.control_id = "uia:expected:hwnd:1".into();
+    context.window_id = "hwnd:1".into();
+    let mut plan = ReplacementPlan {
+        range: TextRange::new(0, context.text_snapshot.len()),
+        expected_before_text: "PRIVATE WRONG".into(),
+        replacement_text: "PRIVATE REPLACEMENT".into(),
+        reason: "test".into(),
+        confidence: 1.0,
+    };
+    let mut logs = Vec::new();
+    let result = apply_uia_text_replacement_with_runner(
+        &context,
+        &plan,
+        MethodId::UiAutomationEditableText,
+        |_, _| panic!("invalid plan must never reach UIA"),
+        |message| logs.push(message.to_owned()),
+    );
+    assert_eq!(result, Err(PlatformError::PreflightFailed));
+    assert!(logs[0].contains("reason=uia_apply_plan_text_mismatch"));
+    plan.expected_before_text = context.text_snapshot.clone();
+    for (output, reason, error) in [
+        (
+            Ok("ok=0\nerror=PRIVATE UNKNOWN\n".into()),
+            "uia_apply_unspecified_failure",
+            PlatformError::PreflightFailed,
+        ),
+        (
+            Err(PlatformError::ReplacementUnavailable),
+            "uia_apply_script_execution_failed",
+            PlatformError::ReplacementUnavailable,
+        ),
+    ] {
+        let result = apply_uia_text_replacement_with_runner(
+            &context,
+            &plan,
+            MethodId::UiAutomationEditableText,
+            |_, _| output,
+            |message| logs.push(message.to_owned()),
+        );
+        assert_eq!(result, Err(error));
+        assert!(logs.last().unwrap().contains(reason));
+    }
+    assert!(logs.iter().all(|line| !line.contains("PRIVATE")));
+}

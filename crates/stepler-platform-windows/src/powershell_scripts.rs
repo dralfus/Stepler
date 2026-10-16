@@ -493,24 +493,39 @@ function Find-ElementByRuntimeId([string] $RuntimeId) {
 $element = Find-ElementByRuntimeId $env:STEPLER_UIA_RUNTIME_ID
 if ($null -eq $element) {
     'ok=0'
+    'error=uia_apply_element_missing'
     exit 0
 }
 if ((Runtime-Id $element) -ne $env:STEPLER_UIA_RUNTIME_ID) {
     'ok=0'
+    'error=uia_apply_runtime_id_changed'
     exit 0
 }
 $valuePattern = Get-Pattern $element ([System.Windows.Automation.ValuePattern]::Pattern)
-if ($null -eq $valuePattern -or $valuePattern.Current.IsReadOnly) {
+if ($null -eq $valuePattern) {
     'ok=0'
+    'error=uia_apply_value_pattern_unavailable'
+    exit 0
+}
+if ($valuePattern.Current.IsReadOnly) {
+    'ok=0'
+    'error=uia_apply_read_only'
     exit 0
 }
 $expected = ConvertFrom-B64 $env:STEPLER_UIA_EXPECTED_B64
 $replacement = ConvertFrom-B64 $env:STEPLER_UIA_REPLACEMENT_B64
 if ([string]$valuePattern.Current.Value -ne $expected) {
     'ok=0'
+    'error=uia_apply_text_changed'
     exit 0
 }
-$valuePattern.SetValue($replacement)
+try {
+    $valuePattern.SetValue($replacement)
+} catch {
+    'ok=0'
+    'error=uia_apply_write_failed'
+    exit 0
+}
 Start-Sleep -Milliseconds 30
 $caret = 0
 if (-not [string]::IsNullOrWhiteSpace($env:STEPLER_UIA_CARET_UTF16)) {

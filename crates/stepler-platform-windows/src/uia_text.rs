@@ -482,18 +482,57 @@ fn apply_uia_text_replacement(
     plan: &ReplacementPlan,
     method: MethodId,
 ) -> Result<ApplyReplacementResult, PlatformError> {
+    apply_uia_text_replacement_with_runner(
+        context,
+        plan,
+        method,
+        run_powershell_script,
+        append_hotkey_signal_log,
+    )
+}
+
+#[cfg(windows)]
+pub(super) fn apply_uia_text_replacement_with_runner(
+    context: &TextContext,
+    plan: &ReplacementPlan,
+    method: MethodId,
+    run_script: impl FnOnce(&str, &[(&str, String)]) -> Result<String, PlatformError>,
+    mut record: impl FnMut(&str),
+) -> Result<ApplyReplacementResult, PlatformError> {
+    let started = Instant::now();
+    let mut fail =
+        |reason: &str, error: PlatformError| {
+            record(&format!(
+            "text_replacement_attempt mode={:?} method={} outcome=failed reason={} elapsed_ms={}",
+            active_correction_mode(), method.as_str(), reason, started.elapsed().as_millis(),
+        ));
+            error
+        };
     let actual_before = slice_by_range(&context.text_snapshot, plan.range)
-        .ok_or(PlatformError::PreflightFailed)?
+        .ok_or_else(|| fail("uia_apply_invalid_range", PlatformError::PreflightFailed))?
         .to_owned();
     if actual_before != plan.expected_before_text {
-        return Err(PlatformError::PreflightFailed);
+        return Err(fail(
+            "uia_apply_plan_text_mismatch",
+            PlatformError::PreflightFailed,
+        ));
     }
 
     let replacement =
-        replace_range_text(&context.text_snapshot, plan.range, &plan.replacement_text)
-            .ok_or(PlatformError::PreflightFailed)?;
-    let runtime_id =
-        parse_uia_runtime_id(&context.control_id).ok_or(PlatformError::ReplacementUnavailable)?;
+        replace_range_text(&context.text_snapshot, plan.range, &plan.replacement_text).ok_or_else(
+            || {
+                fail(
+                    "uia_apply_invalid_replacement_range",
+                    PlatformError::PreflightFailed,
+                )
+            },
+        )?;
+    let runtime_id = parse_uia_runtime_id(&context.control_id).ok_or_else(|| {
+        fail(
+            "uia_apply_invalid_runtime_id",
+            PlatformError::ReplacementUnavailable,
+        )
+    })?;
     let caret_after_utf16 = byte_offset_to_utf16(&context.text_snapshot, plan.range.start)
         + plan.replacement_text.encode_utf16().count();
     let env = [
@@ -514,10 +553,26 @@ fn apply_uia_text_replacement(
         ),
         ("STEPLER_UIA_CARET_UTF16", caret_after_utf16.to_string()),
     ];
-    let output = run_powershell_script(UIA_APPLY_SCRIPT, &env)?;
+    let output = run_script(UIA_APPLY_SCRIPT, &env)
+        .map_err(|error| fail("uia_apply_script_execution_failed", error))?;
     let fields = parse_key_value_lines(&output);
     if fields.get("ok").map(String::as_str) != Some("1") {
-        return Err(PlatformError::PreflightFailed);
+        // Only fixed diagnostic codes are logged; never script output or editor text.
+        let reason = match fields.get("error").map(String::as_str) {
+            Some("uia_apply_element_missing") => "uia_apply_element_missing",
+            Some("uia_apply_runtime_id_changed") => "uia_apply_runtime_id_changed",
+            Some("uia_apply_value_pattern_unavailable") => "uia_apply_value_pattern_unavailable",
+            Some("uia_apply_read_only") => "uia_apply_read_only",
+            Some("uia_apply_text_changed") => "uia_apply_text_changed",
+            Some("uia_apply_write_failed") => "uia_apply_write_failed",
+            _ => "uia_apply_unspecified_failure",
+        };
+        let error = if reason == "uia_apply_write_failed" {
+            PlatformError::ReplacementUnavailable
+        } else {
+            PlatformError::PreflightFailed
+        };
+        return Err(fail(reason, error));
     }
     let actual_after = fields
         .get("after_b64")

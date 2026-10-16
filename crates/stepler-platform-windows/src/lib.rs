@@ -644,33 +644,65 @@ fn text_context() -> Result<TextContext, PlatformError> {
         window_id: hwnd_id(foreground),
         control_id: hwnd_id(focused),
     };
-    let probes = windows_method_probes(&target);
+    capture_text_context_for_target(
+        &target,
+        active_correction_mode(),
+        |method| {
+            capture_by_method(
+                &target,
+                method,
+                foreground,
+                focused,
+                &app_class,
+                &focused_class,
+            )
+        },
+        append_hotkey_signal_log,
+    )
+}
+
+#[cfg(windows)]
+fn capture_text_context_for_target(
+    target: &ForegroundTarget,
+    mode: CorrectionMode,
+    mut capture: impl FnMut(MethodId) -> Result<TextContext, PlatformError>,
+    mut record: impl FnMut(&str),
+) -> Result<TextContext, PlatformError> {
+    let probes = windows_method_probes(target);
     let resolver = MethodResolver::default();
-    let mode = active_correction_mode();
     let mut remaining = probes;
     let mut last_unavailable = None;
+    static NEXT_CAPTURE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let capture_id = NEXT_CAPTURE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut attempt = 0;
     while !remaining.is_empty() {
-        let decision = match resolver.resolve_for_mode(&target, &remaining, mode) {
+        let decision = match resolver.resolve_for_mode(target, &remaining, mode) {
             Ok(decision) => decision,
             Err(_) => {
                 if let Some(error) = last_unavailable {
                     return Err(error);
                 }
                 return Err(PlatformError::UnsupportedControl {
-                    app_class: app_class.clone(),
-                    focused_class: focused_class.clone(),
+                    app_class: target.app_class.clone(),
+                    focused_class: target.focused_class.clone(),
                 });
             }
         };
 
-        match capture_by_method(
-            &target,
-            decision.context_method,
-            foreground,
-            focused,
-            &app_class,
-            &focused_class,
-        ) {
+        attempt += 1;
+        let started = Instant::now();
+        let result = capture(decision.context_method);
+        let reason = result
+            .as_ref()
+            .err()
+            .map(capture_failure_reason)
+            .unwrap_or("none");
+        record(&format!(
+            "text_capture_attempt capture_id={}:{} attempt={} mode={:?} method={} outcome={} reason={} elapsed_ms={}",
+            std::process::id(), capture_id, attempt, mode, decision.context_method.as_str(),
+            if result.is_ok() { "captured" } else { "failed" }, reason, started.elapsed().as_millis(),
+        ));
+        match result {
             Ok(mut context) => {
                 let surface = decision.surface;
                 let profile = if matches!(
@@ -698,7 +730,7 @@ fn text_context() -> Result<TextContext, PlatformError> {
                 context.telemetry = ContextTelemetry {
                     surface_kind: Some(surface.kind.as_str().to_owned()),
                     surface_confidence: Some(surface.confidence),
-                    performance_surface_id: Some(performance_surface_id(&target).to_owned()),
+                    performance_surface_id: Some(performance_surface_id(target).to_owned()),
                     profile: Some(profile.to_owned()),
                     capture_branch: Some(branch.to_owned()),
                     retry_count: u32::from(branch.contains("retry")),
@@ -720,9 +752,32 @@ fn text_context() -> Result<TextContext, PlatformError> {
     }
 
     Err(PlatformError::UnsupportedControl {
-        app_class,
-        focused_class,
+        app_class: target.app_class.clone(),
+        focused_class: target.focused_class.clone(),
     })
+}
+
+#[cfg(windows)]
+fn capture_failure_reason(error: &PlatformError) -> &str {
+    match error {
+        PlatformError::Unsupported => "unsupported",
+        PlatformError::UnsupportedControl { .. } => "unsupported_control",
+        PlatformError::ForegroundUnavailable => "foreground_unavailable",
+        PlatformError::ClipboardUnavailable => "clipboard_unavailable",
+        PlatformError::HotkeyUnavailable => "hotkey_unavailable",
+        PlatformError::ReplacementUnavailable => "replacement_unavailable",
+        PlatformError::PreflightFailed => "preflight_failed",
+        PlatformError::ReplacementUnavailableReason(reason)
+            if !reason.is_empty()
+                && reason.len() <= 96
+                && reason
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') =>
+        {
+            reason
+        }
+        PlatformError::ReplacementUnavailableReason(_) => "replacement_unavailable_reason_redacted",
+    }
 }
 
 #[cfg(windows)]

@@ -1,6 +1,137 @@
 use super::*;
 use stepler_platform::HotkeyListener;
 
+#[cfg(windows)]
+#[test]
+fn capture_diagnostics_preserve_each_failure_before_fallback() {
+    let target = capture_diagnostics_target();
+    let mut attempted = Vec::new();
+    let mut logs = Vec::new();
+    let result = capture_text_context_for_target(
+        &target,
+        CorrectionMode::Pause,
+        |method| {
+            attempted.push(method);
+            Err(PlatformError::ReplacementUnavailableReason(
+                if method == MethodId::WebKeyboardSelection {
+                    "confluence_line_copy_unavailable"
+                } else {
+                    "no_keyboard_focus"
+                }
+                .into(),
+            ))
+        },
+        |message| logs.push(message.to_owned()),
+    );
+    assert_eq!(
+        attempted,
+        vec![
+            MethodId::WebKeyboardSelection,
+            MethodId::UiAutomationEditableText
+        ]
+    );
+    assert_eq!(
+        result,
+        Err(PlatformError::ReplacementUnavailableReason(
+            "no_keyboard_focus".into()
+        ))
+    );
+    assert_eq!(logs.len(), 2);
+    assert!(logs[0].contains("attempt=1 mode=Pause method=web_keyboard_selection"));
+    assert!(logs[0].contains("confluence_line_copy_unavailable"));
+    assert!(logs[1].contains("attempt=2 mode=Pause method=uia_editable_text"));
+    assert!(logs[1].contains("no_keyboard_focus"));
+    let id = |line: &str| {
+        line.split_whitespace()
+            .find(|word| word.starts_with("capture_id="))
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(id(&logs[0]), id(&logs[1]));
+    assert!(logs.iter().all(|line| line.contains("elapsed_ms=")));
+}
+
+#[cfg(windows)]
+fn capture_diagnostics_target() -> ForegroundTarget {
+    ForegroundTarget {
+        app_class: "MozillaWindowClass".into(),
+        focused_class: "MozillaWindowClass".into(),
+        title: "Confluence".into(),
+        process_name: Some("firefox.exe".into()),
+        window_id: "hwnd:1".into(),
+        control_id: "hwnd:1".into(),
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn capture_diagnostics_keep_failure_when_fallback_succeeds() {
+    let target = capture_diagnostics_target();
+    let mut logs = Vec::new();
+    let result = capture_text_context_for_target(
+        &target,
+        CorrectionMode::ScrollLock,
+        |method| {
+            if method == MethodId::WebKeyboardSelection {
+                return Err(PlatformError::ReplacementUnavailableReason(
+                    "confluence_line_copy_unavailable".into(),
+                ));
+            }
+            Ok(TextContext {
+                app_id: "MozillaWindowClass".into(),
+                window_id: "hwnd:1".into(),
+                control_id: "uia:hwnd:1".into(),
+                text_snapshot: "PRIVATE EDITOR TEXT".into(),
+                caret_range: TextRange::caret(0),
+                selection_range: None,
+                capabilities: Capabilities::default(),
+                telemetry: Default::default(),
+            })
+        },
+        |message| logs.push(message.to_owned()),
+    )
+    .unwrap();
+    assert_eq!(result.text_snapshot, "PRIVATE EDITOR TEXT");
+    assert_eq!(logs.len(), 2);
+    assert!(logs[0].contains(
+        "mode=ScrollLock method=web_keyboard_selection outcome=failed reason=confluence_line_copy_unavailable"
+    ));
+    assert!(logs[1].contains("method=uia_editable_text outcome=captured reason=none"));
+    assert!(logs.iter().all(|line| !line.contains("PRIVATE")));
+}
+
+#[cfg(windows)]
+#[test]
+fn capture_diagnostics_record_terminal_error_without_retry_or_sensitive_details() {
+    let target = capture_diagnostics_target();
+    let mut logs = Vec::new();
+    let mut attempts = 0;
+    let result = capture_text_context_for_target(
+        &target,
+        CorrectionMode::Pause,
+        |_| {
+            attempts += 1;
+            Err(PlatformError::PreflightFailed)
+        },
+        |message| logs.push(message.to_owned()),
+    );
+    assert_eq!(result, Err(PlatformError::PreflightFailed));
+    assert_eq!(attempts, 1);
+    assert_eq!(logs.len(), 1);
+    assert!(logs[0].contains("outcome=failed reason=preflight_failed"));
+    for reason in [
+        "PRIVATE EDITOR TEXT\nreason=fake",
+        "https://private.invalid",
+        "",
+        &"x".repeat(97),
+    ] {
+        assert_eq!(
+            capture_failure_reason(&PlatformError::ReplacementUnavailableReason(reason.into())),
+            "replacement_unavailable_reason_redacted"
+        );
+    }
+}
+
 #[test]
 fn skeleton_hotkey_listener_tracks_running_state() {
     let mut listener = WindowsHotkeyListener::default();

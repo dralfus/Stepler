@@ -2852,3 +2852,49 @@ fn uia_apply_local_and_execution_failures_are_distinct_and_private() {
     }
     assert!(logs.iter().all(|line| !line.contains("PRIVATE")));
 }
+
+#[test]
+fn terminal_pane_profile_recognizes_powershell_without_using_tab_captions() {
+    for title in [
+        "Terminal",
+        "Claude Code",
+        "Тикет 21 в соседнем агенте",
+        "Cassette audit",
+        "a custom project name",
+    ] {
+        assert_eq!(
+            terminal_profile::pane_profile_route("PowerShell", title),
+            TerminalPassthrough::PsReadLine
+        );
+    }
+    assert_eq!(
+        terminal_profile::pane_profile_route("Windows PowerShell", "custom"),
+        TerminalPassthrough::PsReadLine
+    );
+    assert_eq!(
+        terminal_profile::pane_profile_route("Ubuntu", "PowerShell"),
+        TerminalPassthrough::UnknownTerminal
+    );
+    assert_eq!(
+        terminal_profile::pane_profile_route("Command Prompt", "PowerShell"),
+        TerminalPassthrough::UnknownTerminal
+    );
+    assert_eq!(
+        terminal_profile::pane_profile_route("PowerShell", "stepler-remote-ready user@host"),
+        TerminalPassthrough::SshRemote
+    );
+    assert_eq!(
+        terminal_profile::pane_profile_route("PowerShell", "stepler-terminal-app qwen"),
+        TerminalPassthrough::TerminalApp
+    );
+}
+
+#[test]
+fn terminal_profile_handoff_rejects_changed_focus_and_stale_resolution() {
+    use terminal_profile::handoff_allowed;
+    assert!(handoff_allowed(1, 1, true, Duration::from_millis(100)));
+    assert!(!handoff_allowed(1, 2, true, Duration::from_millis(100)));
+    assert!(!handoff_allowed(1, 1, false, Duration::from_millis(100)));
+    assert!(!handoff_allowed(0, 0, true, Duration::from_millis(100)));
+    assert!(!handoff_allowed(1, 1, true, Duration::from_millis(251)));
+}

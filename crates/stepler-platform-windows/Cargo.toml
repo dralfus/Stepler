@@ -8,3 +8,6 @@ publish.workspace = true
 [dependencies]
 stepler-core = { path = "../stepler-core" }
 stepler-platform = { path = "../stepler-platform" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_UI_Accessibility"] }

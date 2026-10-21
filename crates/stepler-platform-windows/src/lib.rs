@@ -59,6 +59,8 @@ use terminal_clipboard::*;
 mod terminal_helpers;
 use terminal_helpers::*;
 
+mod terminal_profile;
+
 mod uia_text;
 use uia_text::*;
 
@@ -356,6 +358,11 @@ where
                 if let Some(mode) = correction_mode_from_message_id(message.wparam) {
                     append_hotkey_signal_log(&format!("hook_message_received {mode:?}"));
                     on_hotkey_received(mode);
+                }
+            }
+            WM_STEPLER_TERMINAL_PROFILE => {
+                if let Some(mode) = correction_mode_from_message_id(message.wparam) {
+                    terminal_profile::resolve_and_forward(mode, message.lparam);
                 }
             }
             WM_STEPLER_HOTKEY_UNSUPPORTED => {
@@ -1642,7 +1649,9 @@ pub fn append_hotkey_signal_log(message: &str) {
         .open(path)
         .and_then(|mut file| {
             use std::io::Write;
-            writeln!(file, "{:?} {}", std::time::SystemTime::now(), message)
+            // One append write keeps hook and background-worker lines intact.
+            let line = format!("{:?} {}\n", std::time::SystemTime::now(), message);
+            file.write_all(line.as_bytes())
         });
 }
 
@@ -2349,7 +2358,17 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 });
             if let Some(mode) = mode {
                 post_hotkey_received_from_hook(mode, vk_code, is_down, is_up);
-                post_hotkey_unsupported_from_hook(mode, vk_code, is_down, is_up);
+                if let Some(thread_id) = KEYBOARD_CONTROL_THREAD_ID.get().copied() {
+                    let foreground = foreground_hwnd().unwrap_or(0);
+                    unsafe {
+                        PostThreadMessageW(
+                            thread_id,
+                            WM_STEPLER_TERMINAL_PROFILE,
+                            correction_mode_message_id(mode),
+                            foreground,
+                        );
+                    }
+                }
             }
             append_hotkey_signal_log(&format!(
                 "hook_terminal_suppressed kind={terminal_passthrough:?} vk={vk_code} down={is_down} up={is_up}"
@@ -2889,6 +2908,8 @@ const WM_STEPLER_HOTKEY_RECEIVED: u32 = 0x8003;
 const WM_STEPLER_HOTKEY_UNSUPPORTED: u32 = 0x8004;
 #[cfg(windows)]
 const WM_STEPLER_SSH_REMOTE_FORWARDED: u32 = 0x8005;
+#[cfg(windows)]
+const WM_STEPLER_TERMINAL_PROFILE: u32 = 0x8006;
 #[cfg(windows)]
 const WM_QUIT: u32 = 0x0012;
 #[cfg(windows)]

@@ -1,6 +1,29 @@
 using System.Reflection;
 using System.Text.Json;
 using Stepler.Shared;
+using Stepler.Tray;
+
+var requests = 0;
+var feedback = new HotkeySoundFeedback(() => requests++);
+feedback.Handle(HotkeyEvent("1", "Pause", "HotkeyReceived"), enabled: true);
+AssertEqual(1, requests, "P receipt requests sound before an outcome arrives");
+feedback.Handle(HotkeyEvent("1", "Pause", "NoChange"), enabled: true);
+feedback.Handle(HotkeyEvent("2", "ScrollLock", "HotkeyReceived"), enabled: true);
+feedback.Handle(HotkeyEvent("1", "Pause", "HotkeyReceived"), enabled: true);
+feedback.Handle(HotkeyEvent("3", "Pause", "Unsupported"), enabled: true);
+feedback.Handle(HotkeyEvent("4", "Other", "HotkeyReceived"), enabled: true);
+feedback.Handle(HotkeyEvent("5", "ScrollLock", "HotkeyReceived"), enabled: false);
+feedback.Handle(HotkeyEvent("5", "ScrollLock", "HotkeyReceived"), enabled: true);
+feedback.Handle("{", enabled: true);
+AssertEqual(2, requests, "only distinct accepted P/CP commands request sound while enabled");
+AssertEqual(true, JsonSerializer.Deserialize<SteplerSettings>("{}")!.HotkeySoundEnabled,
+    "existing settings default to audible feedback");
+var silentSettings = JsonSerializer.Serialize(new SteplerSettings { HotkeySoundEnabled = false });
+AssertEqual(false, JsonSerializer.Deserialize<SteplerSettings>(silentSettings)!.HotkeySoundEnabled,
+    "disabled sound survives a settings round trip");
+
+static string HotkeyEvent(string id, string trigger, string state) =>
+    JsonSerializer.Serialize(new { operation_id = id, trigger, state });
 
 var trayAssembly = Assembly.Load("Stepler");
 var trayFormType = trayAssembly.GetType("Stepler.Tray.SteplerTrayForm")
@@ -26,6 +49,11 @@ if (handled)
 }
 
 Console.WriteLine("embedded terminal forwarding does not render a false success");
+
+arguments = new object?[] { HotkeyEvent("5", "ScrollLock", "NoChange"), null, false };
+AssertEqual(true, (bool)formatter.Invoke(null, arguments)!, "silent CP still renders the no-change outcome");
+AssertEqual("CP нечего менять", (string)arguments[1]!, "silent CP outcome text");
+Console.WriteLine("P/CP sound receipt, settings and independent visual outcome are valid");
 
 var defaults = QwenPerPromptLaunchSettings.Default;
 AssertEqual("qwen38-flash-next", defaults.Model, "default model");

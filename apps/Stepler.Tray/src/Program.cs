@@ -140,6 +140,8 @@ internal sealed class SteplerTrayForm : Form
     private readonly ToolStripMenuItem _riskyFallbacksItem;
     private readonly ToolStripMenuItem _darkThemeItem;
     private readonly ToolStripMenuItem _showTimingOverlayItem;
+    private readonly ToolStripMenuItem _hotkeySoundItem;
+    private readonly HotkeySoundFeedback _hotkeySound = new(() => HotkeySound.QueuePlayback(Program.SafeLog));
     private readonly ToolStripMenuItem _timingOverlayDurationItem;
     private readonly ToolStripMenuItem _autostartItem;
     private readonly ToolStripMenuItem _qwenWorkspaceItem;
@@ -255,6 +257,9 @@ internal sealed class SteplerTrayForm : Form
             UpdateSetting(settings => settings.ShowTimingOverlay = _showTimingOverlayItem.Checked, restartRunner: false);
 
         _timingOverlayDurationItem = new ToolStripMenuItem("Время индикатора...");
+        _hotkeySoundItem = new ToolStripMenuItem("Звук при P/CP") { CheckOnClick = true };
+        _hotkeySoundItem.Click += (_, _) =>
+            UpdateSetting(settings => settings.HotkeySoundEnabled = _hotkeySoundItem.Checked, restartRunner: false);
         _timingOverlayDurationItem.Click += (_, _) => ShowTimingOverlayDurationDialog();
 
         _autostartItem = new ToolStripMenuItem("Автозапуск Windows");
@@ -314,6 +319,7 @@ internal sealed class SteplerTrayForm : Form
         menu.Items.Add(_riskyFallbacksItem);
         menu.Items.Add(_darkThemeItem);
         menu.Items.Add(_showTimingOverlayItem);
+        menu.Items.Add(_hotkeySoundItem);
         menu.Items.Add(_timingOverlayDurationItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_autostartItem);
@@ -932,6 +938,7 @@ internal sealed class SteplerTrayForm : Form
         _riskyFallbacksItem.Checked = _settings.RiskyFallbacksEnabled;
         _darkThemeItem.Checked = _settings.DarkTheme;
         _showTimingOverlayItem.Checked = _settings.ShowTimingOverlay;
+        _hotkeySoundItem.Checked = _settings.HotkeySoundEnabled;
         _timingOverlayDurationItem.Text = $"Время индикатора: {_settings.TimingOverlayDurationMs} ms";
         _autostartItem.Checked = AutostartManager.IsEnabled();
         _qwenWorkspaceDirectoryItem.Text = $"Папка проекта Qwen: {ShortPath(ResolveQwenWorkspaceWorkingDirectory())}";
@@ -958,10 +965,10 @@ internal sealed class SteplerTrayForm : Form
         _hotkeyLogWatcher = new FileSystemWatcher(directory, Path.GetFileName(logPath))
         {
             NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName,
-            EnableRaisingEvents = true,
         };
         _hotkeyLogWatcher.Changed += (_, _) => BeginInvoke((Action)ReadNewHotkeyLogLines);
         _hotkeyLogWatcher.Created += (_, _) => BeginInvoke((Action)ReadNewHotkeyLogLines);
+        _hotkeyLogWatcher.EnableRaisingEvents = true;
         Program.SafeLog($"hotkey timing watcher started path={logPath} position={_hotkeyLogPosition}");
     }
 
@@ -979,7 +986,7 @@ internal sealed class SteplerTrayForm : Form
 
     private void ReadNewHotkeyLogLines()
     {
-        if (!_settings.ShowTimingOverlay)
+        if (!_settings.ShowTimingOverlay && !_settings.HotkeySoundEnabled)
         {
             SyncHotkeyLogPosition();
             return;
@@ -1005,7 +1012,8 @@ internal sealed class SteplerTrayForm : Form
             string? line;
             while ((line = reader.ReadLine()) is not null)
             {
-                if (TryHandleEmbeddedTerminalTiming(line))
+                _hotkeySound.Handle(line, _settings.HotkeySoundEnabled);
+                if (!_settings.ShowTimingOverlay || TryHandleEmbeddedTerminalTiming(line))
                 {
                     continue;
                 }
@@ -1790,6 +1798,7 @@ internal sealed class SteplerSettings
     public bool RiskyFallbacksEnabled { get; set; }
     public bool DarkTheme { get; set; } = true;
     public bool ShowTimingOverlay { get; set; } = true;
+    public bool HotkeySoundEnabled { get; set; } = true;
     public int TimingOverlayDurationMs { get; set; } = 1000;
     public string? QwenWorkspaceDirectory { get; set; }
     public string QwenWorkspaceModel { get; set; } = QwenPerPromptLaunchSettings.Default.Model;
@@ -1963,11 +1972,7 @@ internal static class SteplerSettingsStore
         WriteIndented = true,
     };
 
-    public static string SettingsPath()
-    {
-        var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-        return Path.Combine(appData, "Stepler", "settings.json");
-    }
+    public static string SettingsPath() => HotkeySound.SettingsPath();
 
     public static SteplerSettings Load()
     {

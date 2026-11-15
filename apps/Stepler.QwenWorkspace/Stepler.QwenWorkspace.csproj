@@ -14,6 +14,8 @@
     <DefaultItemExcludes>$(DefaultItemExcludes);obj\**;bin\**</DefaultItemExcludes>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="..\Stepler.Tray\resources\HotkeyAccepted.wav" LogicalName="Stepler.HotkeyAccepted.wav" />
+    <Compile Include="..\Stepler.Shared\HotkeySound.cs" Link="HotkeySound.cs" />
     <Compile Include="..\Stepler.Shared\QwenInputCorrectionController.cs" Link="QwenInputCorrectionController.cs" />
     <Compile Include="..\Stepler.Shared\QwenStreamJsonProtocol.cs" Link="QwenStreamJsonProtocol.cs" />
   </ItemGroup>

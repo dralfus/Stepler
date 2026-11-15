@@ -565,6 +565,7 @@ fn run_hotkeys() {
     let settings = RuntimeSettings::from_env();
     let performance_tracker = RefCell::new(PerformanceTracker::default());
     let hotkey_starts = RefCell::new(PendingHotkeyStarts::default());
+    let mut receipt_sequence = 0u64;
 
     eprintln!("Stepler hotkey runner started.");
     eprintln!("Registered: Pause, Ctrl+Pause. Controls: LeftCtrl=RU, RightCtrl=EN, Menu=next.");
@@ -599,8 +600,11 @@ fn run_hotkeys() {
             }
         },
         |mode| {
-            hotkey_starts.borrow_mut().record(mode, Instant::now());
-            log_hotkey_received(log_path.as_path(), mode);
+            if settings.hotkey_enabled(mode) {
+                hotkey_starts.borrow_mut().record(mode, Instant::now());
+                receipt_sequence += 1;
+                log_hotkey_received(log_path.as_path(), mode, receipt_sequence);
+            }
         },
         |mode| {
             let mut tracker = performance_tracker.borrow_mut();
@@ -936,10 +940,11 @@ fn log_embedded_terminal_forwarded(
     append_log(log_path, &event.to_json_line());
 }
 
-fn log_hotkey_received(log_path: &std::path::Path, mode: CorrectionMode) {
+fn log_hotkey_received(log_path: &std::path::Path, mode: CorrectionMode, sequence: u64) {
+    let timestamp = timestamp_unix_ms();
     let event = OperationLogEvent {
-        operation_id: String::from("hotkey"),
-        timestamp_unix_ms: timestamp_unix_ms(),
+        operation_id: format!("hotkey-{}-{timestamp}-{sequence}", std::process::id()),
+        timestamp_unix_ms: timestamp,
         trigger: LogTrigger::from(mode),
         state: OperationState::HotkeyReceived,
         app: None,

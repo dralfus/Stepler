@@ -2295,7 +2295,6 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     state.handle_classic_console_pause_key(vk_code, is_down, is_up)
                 });
             if let Some(mode) = mode {
-                post_hotkey_received_from_hook(mode, vk_code, is_down, is_up);
                 post_hotkey_unsupported_from_hook(mode, vk_code, is_down, is_up);
             }
             append_hotkey_signal_log(&format!(

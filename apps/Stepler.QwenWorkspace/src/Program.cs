@@ -552,6 +552,7 @@ internal sealed class WorkspaceForm : Form
 
         e.Handled = true;
         e.SuppressKeyPress = true;
+        HotkeySound.QueuePlayback(Program.SafeLog, HotkeySound.IsEnabledInSavedSettings);
         _correction.ApplyCorrection(mode);
     }
 

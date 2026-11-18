@@ -20,8 +20,8 @@ pub struct PhraseScore {
 }
 
 pub fn is_converted_phrase_more_likely(source: &str, converted: &str) -> Option<f32> {
-    if is_forced_layout_override(source, converted) {
-        return Some(0.99);
+    if let Some(convert) = layout_override_prefers_conversion(source, converted) {
+        return convert.then_some(0.99);
     }
 
     let source_score = score_phrase(source)?;
@@ -266,17 +266,21 @@ fn runtime_layout_overrides_path() -> Option<PathBuf> {
     Some(base.join("resources").join("layout-overrides.tsv"))
 }
 
-fn is_forced_layout_override(source: &str, converted: &str) -> bool {
+fn layout_override_prefers_conversion(source: &str, converted: &str) -> Option<bool> {
     let source = normalize_override_text(source);
     let converted = normalize_override_text(converted);
     if source.is_empty() || converted.is_empty() {
-        return false;
+        return None;
     }
 
-    models()
-        .layout_overrides
-        .get(&source)
-        .is_some_and(|target| target == &converted)
+    let overrides = &models().layout_overrides;
+    if overrides.get(&source) == Some(&converted) {
+        Some(true)
+    } else if overrides.get(&converted) == Some(&source) {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 fn normalize_override_text(text: &str) -> String {

@@ -214,6 +214,30 @@ mod tests {
     }
 
     #[test]
+    fn scrolllock_corrects_backtick_word_in_mixed_line() {
+        let context = TextContext::new("to` нет&");
+
+        let plan = build_replacement_plan(&context, CorrectionMode::ScrollLock).unwrap();
+
+        assert_eq!(plan.range, TextRange::new(0, "to`".len()));
+        assert_eq!(plan.expected_before_text, "to`");
+        assert_eq!(plan.replacement_text, "ещё");
+    }
+
+    #[test]
+    fn scrolllock_preserves_corrected_word_and_plain_english_to() {
+        for text in ["ещё нет&", "go to"] {
+            let context = TextContext::new(text);
+
+            assert_eq!(
+                build_replacement_plan(&context, CorrectionMode::ScrollLock),
+                Err(CorrectionError::NoTextToReplace),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn scrolllock_expands_token_when_caret_is_inside_word() {
         let context = TextContext::new("раз два три. xtnsht,\nлюбовь\nk.,jdm")
             .with_caret(TextRange::caret("раз два три. xtnsht,\nлюбовь\nk.,j".len()));

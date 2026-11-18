@@ -23,6 +23,13 @@ use clipboard_selection::*;
 mod console_buffer;
 use console_buffer::*;
 
+#[cfg(windows)]
+mod hotkey_diagnostics;
+#[cfg(windows)]
+pub use hotkey_diagnostics::record_hotkey_incident;
+#[cfg(not(windows))]
+pub fn record_hotkey_incident(_reason: &str, _details: &str) {}
+
 mod diagnostics;
 use diagnostics::{
     focus_diagnostics_impl, hotkey_failure_trace_summary_impl, method_diagnostics_impl,
@@ -311,6 +318,7 @@ where
 {
     install_keyboard_control_hook()?;
     let _hook = KeyboardControlHookGuard;
+    hotkey_diagnostics::start_raw_input();
 
     let mut message = Msg::default();
     loop {
@@ -327,6 +335,7 @@ where
                 HOTKEY_ID_PAUSE => {
                     append_hotkey_signal_log("wm_hotkey pause");
                     let mode = stepler_core::CorrectionMode::Pause;
+                    hotkey_diagnostics::dispatched(mode, message.time);
                     on_hotkey_received(mode);
                     on_hotkey(mode);
                     drain_pending_hotkey_messages();
@@ -334,6 +343,7 @@ where
                 HOTKEY_ID_SCROLL_LOCK => {
                     append_hotkey_signal_log("wm_hotkey ctrl_pause");
                     let mode = stepler_core::CorrectionMode::ScrollLock;
+                    hotkey_diagnostics::dispatched(mode, message.time);
                     on_hotkey_received(mode);
                     std::thread::sleep(Duration::from_millis(180));
                     release_modifier_keys();
@@ -345,6 +355,7 @@ where
             WM_STEPLER_HOTKEY => {
                 if let Some(mode) = correction_mode_from_message_id(message.wparam) {
                     append_hotkey_signal_log(&format!("hook_message {mode:?}"));
+                    hotkey_diagnostics::dispatched(mode, message.time);
                     on_hotkey_received(mode);
                     if mode == stepler_core::CorrectionMode::ScrollLock {
                         std::thread::sleep(Duration::from_millis(180));
@@ -1613,6 +1624,7 @@ fn drain_pending_hotkey_messages() {
         if removed == 0 {
             break;
         }
+        hotkey_diagnostics::queue_drop("registered_hotkey", message.wparam, message.time);
     }
 
     loop {
@@ -1628,31 +1640,13 @@ fn drain_pending_hotkey_messages() {
         if removed == 0 {
             break;
         }
+        hotkey_diagnostics::queue_drop("stepler_hotkey", message.wparam, message.time);
     }
 }
 
 #[cfg(windows)]
 pub fn append_hotkey_signal_log(message: &str) {
-    let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") else {
-        return;
-    };
-    let path = std::path::PathBuf::from(local_app_data)
-        .join("Stepler")
-        .join("logs")
-        .join("hotkey_signal.log");
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut file| {
-            use std::io::Write;
-            // One append write keeps hook and background-worker lines intact.
-            let line = format!("{:?} {}\n", std::time::SystemTime::now(), message);
-            file.write_all(line.as_bytes())
-        });
+    hotkey_diagnostics::breadcrumb(message);
 }
 
 fn slice_by_range(text: &str, range: TextRange) -> Option<&str> {
@@ -2214,8 +2208,17 @@ unsafe extern "system" fn low_level_keyboard_proc(
     if !(is_down || is_up) {
         return CallNextHookEx(0, code, wparam, lparam);
     }
+    if is_down
+        && matches!(vk_code, VK_PAUSE | VK_CANCEL)
+        && !should_ignore_keyboard_hook_event(event)
+    {
+        hotkey_diagnostics::hook_pause(event.time);
+    }
     if matches!(vk_code, VK_PAUSE | VK_CANCEL) {
         if foreground_is_stepler_qwen_surface() {
+            if is_down && !should_ignore_keyboard_hook_event(event) {
+                hotkey_diagnostics::hook_decision(None);
+            }
             let _ = KEYBOARD_CONTROL_STATE
                 .get_or_init(|| Mutex::new(KeyboardControlHookState::default()))
                 .lock()
@@ -2487,6 +2490,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
     if let Some(mode) = mode {
         if !correction_hotkey_enabled(mode) {
+            hotkey_diagnostics::hook_decision(Some(mode));
             append_hotkey_signal_log(&format!("hook_mode_disabled {mode:?}"));
             return CallNextHookEx(0, code, wparam, lparam);
         }
@@ -2497,10 +2501,12 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 correction_mode_message_id(mode),
                 0,
             );
+            hotkey_diagnostics::hook_post_result(mode, posted != 0, "correction");
             append_hotkey_signal_log(&format!(
                 "hook_post mode={mode:?} vk={vk_code} down={is_down} up={is_up} posted={posted}"
             ));
         } else {
+            hotkey_diagnostics::hook_post_result(mode, false, "correction_no_thread");
             append_hotkey_signal_log(&format!("hook_no_thread mode={mode:?} vk={vk_code}"));
         }
 
@@ -2581,6 +2587,7 @@ fn post_correction_hotkey_from_hook(
     is_up: bool,
 ) {
     if !correction_hotkey_enabled(mode) {
+        hotkey_diagnostics::hook_decision(Some(mode));
         append_hotkey_signal_log(&format!("hook_mode_disabled {mode:?}"));
         return;
     }
@@ -2593,10 +2600,12 @@ fn post_correction_hotkey_from_hook(
                 0,
             )
         };
+        hotkey_diagnostics::hook_post_result(mode, posted != 0, "correction");
         append_hotkey_signal_log(&format!(
             "hook_post mode={mode:?} vk={vk_code} down={is_down} up={is_up} posted={posted}"
         ));
     } else {
+        hotkey_diagnostics::hook_post_result(mode, false, "correction_no_thread");
         append_hotkey_signal_log(&format!("hook_no_thread mode={mode:?} vk={vk_code}"));
     }
 }
@@ -2666,7 +2675,7 @@ fn post_ssh_remote_forwarded_from_hook(
 #[cfg(windows)]
 fn post_hotkey_signal_from_hook(
     message: u32,
-    label: &str,
+    label: &'static str,
     mode: stepler_core::CorrectionMode,
     vk_code: u32,
     is_down: bool,
@@ -2675,10 +2684,12 @@ fn post_hotkey_signal_from_hook(
     if let Some(thread_id) = KEYBOARD_CONTROL_THREAD_ID.get().copied() {
         let posted =
             unsafe { PostThreadMessageW(thread_id, message, correction_mode_message_id(mode), 0) };
+        hotkey_diagnostics::hook_post_result(mode, posted != 0, label);
         append_hotkey_signal_log(&format!(
             "{label} mode={mode:?} vk={vk_code} down={is_down} up={is_up} posted={posted}"
         ));
     } else {
+        hotkey_diagnostics::hook_post_result(mode, false, label);
         append_hotkey_signal_log(&format!("{label}_no_thread mode={mode:?} vk={vk_code}"));
     }
 }
@@ -2956,6 +2967,7 @@ struct Msg {
     lparam: isize,
     time: u32,
     pt: Point,
+    private: u32,
 }
 
 #[cfg(windows)]

@@ -705,12 +705,36 @@ internal sealed class SteplerTrayForm : Form
                 Arguments = "run-hotkeys",
                 WorkingDirectory = workingDirectory,
                 UseShellExecute = false,
+                RedirectStandardOutput = true,
                 CreateNoWindow = true,
                 WindowStyle = ProcessWindowStyle.Hidden,
             }.WithSteplerSettings(_settings).WithSteplerRuntimePaths());
 
             if (_runner is not null)
             {
+                var runner = _runner;
+                runner.OutputDataReceived += (_, args) =>
+                {
+                    if (args.Data is not { } line || IsDisposed || !IsHandleCreated)
+                    {
+                        return;
+                    }
+                    try
+                    {
+                        BeginInvoke(() =>
+                        {
+                            if (_runner == runner)
+                            {
+                                HandleHotkeyFeedback(line);
+                            }
+                        });
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // The tray window may be closing.
+                    }
+                };
+                runner.BeginOutputReadLine();
                 _runner.EnableRaisingEvents = true;
                 _runner.Exited += (_, _) => OnRunnerExited();
                 TryAttachRunnerJob(_runner);
@@ -1012,16 +1036,7 @@ internal sealed class SteplerTrayForm : Form
             string? line;
             while ((line = reader.ReadLine()) is not null)
             {
-                _hotkeySound.Handle(line, _settings.HotkeySoundEnabled);
-                if (!_settings.ShowTimingOverlay || TryHandleEmbeddedTerminalTiming(line))
-                {
-                    continue;
-                }
-
-                if (TryFormatHotkeyTiming(line, out var text, out var failed))
-                {
-                    ShowTimingOverlay(text, failed);
-                }
+                HandleHotkeyFeedback(line);
             }
 
             _hotkeyLogPosition = stream.Position;
@@ -1042,6 +1057,16 @@ internal sealed class SteplerTrayForm : Form
         catch
         {
             _hotkeyLogPosition = 0;
+        }
+    }
+
+    private void HandleHotkeyFeedback(string line)
+    {
+        _hotkeySound.Handle(line, _settings.HotkeySoundEnabled);
+        if (_settings.ShowTimingOverlay && !TryHandleEmbeddedTerminalTiming(line)
+            && TryFormatHotkeyTiming(line, out var text, out var failed))
+        {
+            ShowTimingOverlay(text, failed);
         }
     }
 
@@ -1127,6 +1152,15 @@ internal sealed class SteplerTrayForm : Form
         _embeddedTerminalPendingLabel = null;
         if (label is not null)
         {
+            try
+            {
+                File.AppendAllText(Path.Combine(Program.LogDirectory(), "hotkey_incidents.log"),
+                    $"timestamp_unix_ms={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()} pid={Environment.ProcessId} reason=embedded_terminal_ack_timeout mode={label}{Environment.NewLine}");
+            }
+            catch (Exception error)
+            {
+                Program.SafeLog($"embedded terminal incident log error {error.GetType().Name}");
+            }
             ShowTimingOverlay($"{label} обработчик не загружен", failed: true);
         }
     }

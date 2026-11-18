@@ -166,6 +166,23 @@ function Write-SteplerPerformanceEvent {
             duration_ms = $DurationMs
             timings_ms = $timingValues
         }
+        if (($Outcome -eq 'Completed' -and $DurationMs -ge 2000) -or
+            ($Outcome -ne 'Completed' -and $Outcome -ne 'NoChange')) {
+            $reason = if ($Outcome -eq 'Completed') { 'slow_conversion' } else { 'conversion_failed' }
+            $incidentPath = Join-Path $logDirectory 'hotkey_incidents.log'
+            try {
+                Add-Content -LiteralPath $incidentPath -Value ("timestamp_unix_ms={0} pid={1} reason={2} {3}" -f
+                    $event.timestamp_unix_ms, $PID, $reason, ($event | ConvertTo-Json -Compress -Depth 5)) -Encoding UTF8
+            } catch {
+                # Keep performance recording even if incident recording fails.
+            }
+        }
+        if ($Outcome -eq 'Completed') {
+            $event.input_length = $null
+            $event.replacement_length = $null
+            $event.range = $null
+            $event.timings_ms = @()
+        }
         Add-Content -LiteralPath $logPath -Value ($event | ConvertTo-Json -Compress -Depth 5) -Encoding UTF8
     } catch {
         # Telemetry must never change the correction behavior.

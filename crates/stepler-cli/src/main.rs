@@ -6,16 +6,12 @@ mod performance_snapshot;
 mod psreadline;
 
 use psreadline::{PsReadLineMethod, PsReadLineRequest};
-use stepler_app::{
-    guard_clipboard_from_snapshot, ClipboardGuardReport, OperationError, OperationRunner,
-};
+use stepler_app::{guard_clipboard_from_snapshot, OperationError, OperationRunner};
 use stepler_core::{
     build_replacement_plan, CorrectionError, CorrectionMode, LogTrigger, MethodId,
     OperationLogEvent, OperationMetrics, OperationState, PerformanceEvent, TelemetryTiming,
 };
-use stepler_platform::{
-    ClipboardBackend, ClipboardSnapshot, PlatformError, TextContextProvider, TextReplacer,
-};
+use stepler_platform::{ClipboardBackend, PlatformError, TextContextProvider, TextReplacer};
 use stepler_platform_windows::{
     focus_diagnostics, install_console_modifier_release_handler,
     message_loop_with_keyboard_controls, method_diagnostics, release_modifier_keys,
@@ -603,7 +599,7 @@ fn run_hotkeys() {
             if settings.hotkey_enabled(mode) {
                 hotkey_starts.borrow_mut().record(mode, Instant::now());
                 receipt_sequence += 1;
-                log_hotkey_received(log_path.as_path(), mode, receipt_sequence);
+                notify_hotkey_received(mode, receipt_sequence);
             }
         },
         |mode| {
@@ -786,7 +782,6 @@ fn handle_hotkey_event<F, C, R, B>(
                 eprintln!("layout after correction: {layout_result}");
             }
             if let Some(report) = &outcome.clipboard_guard {
-                log_clipboard_guard(log_path, report);
                 if report.donor_marker_seen {
                     eprintln!(
                         "clipboard warning: detected HotkeyHandler marker; old app may be handling the same hotkey"
@@ -809,6 +804,19 @@ fn handle_hotkey_event<F, C, R, B>(
             } else {
                 outcome.metrics.clone()
             };
+            let layout_failed = layout_result
+                .as_deref()
+                .is_some_and(|value| value.starts_with("layout_failed_"));
+            let clipboard_problem = outcome
+                .clipboard_guard
+                .as_ref()
+                .is_some_and(|report| !report.restore_ok || report.donor_marker_seen);
+            if layout_failed || clipboard_problem {
+                stepler_platform_windows::record_hotkey_incident("conversion_side_effect_failed", &format!(
+                    "operation_id={} mode={mode:?} layout={layout_result:?} clipboard_problem={clipboard_problem}",
+                    outcome.operation_id,
+                ));
+            }
             let event = OperationLogEvent {
                 operation_id: outcome.operation_id.clone(),
                 timestamp_unix_ms: timestamp_unix_ms(),
@@ -818,15 +826,26 @@ fn handle_hotkey_event<F, C, R, B>(
                 provider: Some(String::from("WindowsTextContextProvider")),
                 replacer: Some(outcome.apply_result.method.clone()),
                 range: Some(outcome.plan.range),
-                expected_before_text: Some(log_preview(&outcome.plan.expected_before_text, 80)),
-                replacement_text: Some(log_preview(&outcome.plan.replacement_text, 80)),
+                expected_before_text: None,
+                replacement_text: None,
                 layout_result: layout_result.clone(),
                 resolver_trace: None,
                 clipboard_used: false,
                 duration_ms: operation_metrics.duration_ms,
                 timings: operation_metrics.timings.clone(),
             };
-            append_log(log_path, &event.to_json_line());
+            if layout_failed {
+                append_log(log_path, &event.to_json_line());
+            } else {
+                notify_tray(
+                    &serde_json::json!({
+                        "trigger": format!("{mode:?}"),
+                        "state": "Completed",
+                        "duration_ms": operation_metrics.duration_ms,
+                    })
+                    .to_string(),
+                );
+            }
             append_performance_event(
                 log_path,
                 performance_tracker,
@@ -853,10 +872,14 @@ fn handle_hotkey_event<F, C, R, B>(
                 return;
             }
             let error_text = format_operation_error(error);
+            let duration_ms = started.elapsed().as_millis();
             let no_change = is_no_text_to_replace_error(error);
             let unsupported = is_unsupported_error(error);
-            let resolver_trace =
-                stepler_platform_windows::hotkey_failure_trace_summary(mode, &error_text).ok();
+            let resolver_trace = (!no_change)
+                .then(|| {
+                    stepler_platform_windows::hotkey_failure_trace_summary(mode, &error_text).ok()
+                })
+                .flatten();
             let event = OperationLogEvent {
                 operation_id: String::from("unknown"),
                 timestamp_unix_ms: timestamp_unix_ms(),
@@ -877,10 +900,23 @@ fn handle_hotkey_event<F, C, R, B>(
                 layout_result: None,
                 resolver_trace,
                 clipboard_used: false,
-                duration_ms: started.elapsed().as_millis(),
+                duration_ms,
                 timings: Vec::new(),
             };
             append_log(log_path, &event.to_json_line());
+            if !no_change || duration_ms >= 2_000 {
+                stepler_platform_windows::record_hotkey_incident(
+                    if no_change {
+                        "slow_no_change"
+                    } else {
+                        "conversion_failed"
+                    },
+                    &format!(
+                        "mode={mode:?} duration_ms={} error={:?} resolver={:?}",
+                        event.duration_ms, event.expected_before_text, event.resolver_trace,
+                    ),
+                );
+            }
             let context = operation_error_context(error);
             let replacement_method = context.and_then(|value| {
                 value
@@ -891,7 +927,7 @@ fn handle_hotkey_event<F, C, R, B>(
                     .map(|method| method.as_str())
             });
             let error_metrics = OperationMetrics {
-                duration_ms: started.elapsed().as_millis(),
+                duration_ms,
                 timings: Vec::new(),
             };
             append_performance_event(
@@ -940,7 +976,7 @@ fn log_embedded_terminal_forwarded(
     append_log(log_path, &event.to_json_line());
 }
 
-fn log_hotkey_received(log_path: &std::path::Path, mode: CorrectionMode, sequence: u64) {
+fn notify_hotkey_received(mode: CorrectionMode, sequence: u64) {
     let timestamp = timestamp_unix_ms();
     let event = OperationLogEvent {
         operation_id: format!("hotkey-{}-{timestamp}-{sequence}", std::process::id()),
@@ -959,7 +995,12 @@ fn log_hotkey_received(log_path: &std::path::Path, mode: CorrectionMode, sequenc
         duration_ms: 0,
         timings: Vec::new(),
     };
-    append_log(log_path, &event.to_json_line());
+    notify_tray(event.to_json_line().trim_end());
+}
+
+fn notify_tray(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout().lock(), "{line}");
 }
 
 fn log_hotkey_unsupported(
@@ -1021,7 +1062,7 @@ fn append_performance_event(
     clipboard_used: bool,
 ) {
     let cold_warm = performance_tracker.classify(context, replacement_method, mode);
-    let performance_event = PerformanceEvent::from_operation(
+    let mut performance_event = PerformanceEvent::from_operation(
         operation_id,
         timestamp_unix_ms(),
         LogTrigger::from(mode),
@@ -1037,6 +1078,19 @@ fn append_performance_event(
         cold_warm,
         clipboard_used,
     );
+    let local_success = outcome == OperationState::Completed && context.is_some();
+    if local_success {
+        if performance_event.duration_ms >= 2_000 {
+            stepler_platform_windows::record_hotkey_incident(
+                "slow_conversion",
+                performance_event.to_json_line().trim_end(),
+            );
+        }
+        performance_event.timings.clear();
+        performance_event.range = None;
+        performance_event.input_length = None;
+        performance_event.replacement_length = None;
+    }
     append_log(log_path, &performance_event.to_json_line());
 }
 
@@ -1434,8 +1488,9 @@ Write-SteplerPerformanceEvent -OperationId 'bridge-test' -Mode pause -Outcome 'C
         let event = std::fs::read_to_string(&log_path).unwrap();
         assert!(event.contains("\"event\":\"performance_operation_v1\""));
         assert!(event.contains("\"operation_id\":\"bridge-test\""));
-        assert!(event.contains("\"range\":[0,6]"));
-        assert!(event.contains("\"timings_ms\":[{\"phase\":\"capture\",\"elapsed_ms\":7},{\"phase\":\"replacement\",\"elapsed_ms\":3}]"));
+        assert!(event.contains("\"range\":null"));
+        assert!(event.contains("\"timings_ms\":[]"));
+        assert!(!temp_dir.join("hotkey_incidents.log").exists());
         assert!(!event.contains("secret user text"));
 
         let _ = std::fs::remove_dir_all(temp_dir);
@@ -1483,63 +1538,6 @@ fn parse_last_hwnd_id(value: &str) -> Option<isize> {
     isize::from_str_radix(hex, 16).ok()
 }
 
-fn log_clipboard_guard(path: &std::path::Path, report: &ClipboardGuardReport) {
-    let before_summary = clipboard_summary(&report.before);
-    let after_summary = report
-        .after_before_restore
-        .as_ref()
-        .map(clipboard_summary)
-        .unwrap_or_else(|| String::from("unavailable"));
-    let final_summary = report
-        .final_snapshot
-        .as_ref()
-        .map(clipboard_summary)
-        .unwrap_or_else(|| String::from("unavailable"));
-
-    append_log(
-        path,
-        &format!(
-            "{{\"event\":\"clipboard_guard\",\"before\":{},\"after_before_restore\":{},\"clipboard_changed\":{},\"restore_ok\":{},\"restore_attempts\":{},\"donor_marker_seen\":{},\"final\":{},\"last_error\":{}}}\n",
-            json_string(&before_summary),
-            json_string(&after_summary),
-            report.clipboard_changed,
-            report.restore_ok,
-            report.restore_attempts,
-            report.donor_marker_seen,
-            json_string(&final_summary),
-            report
-                .last_error
-                .as_ref()
-                .map(|error| json_string(error))
-                .unwrap_or_else(|| String::from("null")),
-        ),
-    );
-}
-
-fn clipboard_summary(snapshot: &ClipboardSnapshot) -> String {
-    let text = snapshot
-        .text
-        .as_ref()
-        .map(|text| {
-            let mut preview = text.chars().take(40).collect::<String>();
-            if text.chars().count() > 40 {
-                preview.push_str("...");
-            }
-            preview.replace("\r\n", "\\n")
-        })
-        .unwrap_or_else(|| String::from("<no text>"));
-    let formats = snapshot
-        .formats
-        .iter()
-        .map(|format| format.format.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    format!(
-        "seq={:?}; text={}; formats=[{}]",
-        snapshot.sequence_number, text, formats
-    )
-}
-
 fn json_string(value: &str) -> String {
     let mut escaped = String::from("\"");
     for ch in value.chars() {
@@ -1579,23 +1577,14 @@ fn format_operation_error(error: &OperationError) -> String {
             .map(|binding| binding.context_method.as_str())
             .unwrap_or("unknown");
         return format!(
-            "Correction({correction:?}); method={method}; control={}; caret={}..{}; selection={:?}; text_preview={}",
+            "Correction({correction:?}); method={method}; control={}; caret={}..{}; selection={:?}",
             context.control_id,
             context.caret_range.start,
             context.caret_range.end,
-            context.selection_range,
-            log_preview(&context.text_snapshot, 120)
+            context.selection_range
         );
     }
     format!("{error:?}")
-}
-
-fn log_preview(value: &str, max_chars: usize) -> String {
-    let mut preview = value.chars().take(max_chars).collect::<String>();
-    if value.chars().count() > max_chars {
-        preview.push_str("...");
-    }
-    preview
 }
 
 fn parse_delay_seconds(args: &[String]) -> Option<Duration> {

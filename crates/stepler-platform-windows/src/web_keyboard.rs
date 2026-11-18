@@ -453,9 +453,12 @@ impl WebKeyboardSelectionMethod {
                     text,
                     false,
                 );
-                if context.text_snapshot.trim().is_empty()
-                    || web_keyboard_text_has_line_break(&context.text_snapshot)
-                    || stepler_core::build_replacement_plan(
+                let rejection = if context.text_snapshot.trim().is_empty() {
+                    Some(String::from("empty"))
+                } else if web_keyboard_text_has_line_break(&context.text_snapshot) {
+                    Some(String::from("line_break"))
+                } else {
+                    stepler_core::build_replacement_plan(
                         &context,
                         if scrolllock_mode {
                             CorrectionMode::ScrollLock
@@ -463,8 +466,14 @@ impl WebKeyboardSelectionMethod {
                             CorrectionMode::Pause
                         },
                     )
-                    .is_err()
-                {
+                    .err()
+                    .map(|error| format!("plan_failed:{error:?}"))
+                };
+                if let Some(reason) = rejection {
+                    append_hotkey_signal_log(&format!(
+                        "confluence_line_context_rejected reason={reason} len={}",
+                        context.text_snapshot.len()
+                    ));
                     // A nonempty copied selection can be collapsed safely; never
                     // extend it into the previous cell to look for more context.
                     restore_web_line_left_context_caret();

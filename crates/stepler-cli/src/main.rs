@@ -20,6 +20,8 @@ use stepler_platform_windows::{
     WindowsTextContextProvider, WindowsTextReplacer,
 };
 
+const MEASUREMENT_ENVIRONMENTS: [&str; 2] = ["home-win11", "work-win11"];
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("run-hotkeys") {
@@ -1086,12 +1088,18 @@ fn append_performance_event(
                 performance_event.to_json_line().trim_end(),
             );
         }
-        performance_event.timings.clear();
-        performance_event.range = None;
-        performance_event.input_length = None;
-        performance_event.replacement_length = None;
+        compact_completed_performance_event(&mut performance_event);
     }
     append_log(log_path, &performance_event.to_json_line());
+}
+
+fn compact_completed_performance_event(event: &mut PerformanceEvent) {
+    if !MEASUREMENT_ENVIRONMENTS.contains(&event.environment_label.as_str()) {
+        event.timings.clear();
+    }
+    event.range = None;
+    event.input_length = None;
+    event.replacement_length = None;
 }
 
 fn log_ssh_remote_forwarded(
@@ -1396,6 +1404,47 @@ mod tests {
     }
 
     #[test]
+    fn completed_performance_log_preserves_phases_only_in_measurement_environments() {
+        let context = stepler_core::TextContext::new("ghbdtn");
+        let plan = build_replacement_plan(&context, CorrectionMode::Pause).unwrap();
+        let timings = [TelemetryTiming {
+            phase: String::from("apply"),
+            elapsed_ms: 17,
+        }];
+
+        for (environment, expected_timings) in [
+            ("work-win11", timings.as_slice()),
+            ("home-win11", timings.as_slice()),
+            ("unlabeled", &[]),
+            ("custom", &[]),
+        ] {
+            let mut event = PerformanceEvent::from_operation(
+                "test",
+                42,
+                LogTrigger::Pause,
+                OperationState::Completed,
+                "1.0.test",
+                environment,
+                Some(&context),
+                Some(&plan),
+                None,
+                0,
+                &timings,
+                None,
+                "warm",
+                false,
+            );
+
+            compact_completed_performance_event(&mut event);
+
+            assert_eq!(event.timings, expected_timings, "{environment}");
+            assert_eq!(event.range, None);
+            assert_eq!(event.input_length, None);
+            assert_eq!(event.replacement_length, None);
+        }
+    }
+
+    #[test]
     fn ssh_forwarding_uses_a_separate_performance_branch() {
         let event = ssh_remote_forwarded_performance_event(
             "ssh-forwarded-test",
@@ -1461,13 +1510,15 @@ mod tests {
         let runner = format!(
             r#"
 $env:STEPLER_HOTKEY_LOG_PATH = '{escaped_log_path}'
-$env:STEPLER_PERF_ENV = 'home-win11'
 . '{escaped_adapter_path}' -SteplerCli $env:ComSpec -NoBindings -Quiet
 $timings = @(
     [pscustomobject]@{{ phase = 'capture'; elapsed_ms = 7 }},
     [pscustomobject]@{{ phase = 'replacement'; elapsed_ms = 3 }}
 )
-Write-SteplerPerformanceEvent -OperationId 'bridge-test' -Mode pause -Outcome 'Completed' -SurfaceKind 'PowerShell' -ContextMethod 'psreadline' -ReplacementMethod 'psreadline' -Profile 'none' -Branch 'psreadline-buffer' -SelectionState 'none' -ColdWarm 'cold' -RetryCount 0 -InputLength 6 -ReplacementLength 6 -RangeStart 0 -RangeEnd 6 -ClipboardUsed $false -DurationMs 10 -Timings $timings
+foreach ($environment in 'work-win11', 'home-win11', '', 'custom') {{
+    $env:STEPLER_PERF_ENV = $environment
+    Write-SteplerPerformanceEvent -OperationId 'bridge-test' -Mode pause -Outcome 'Completed' -SurfaceKind 'PowerShell' -ContextMethod 'psreadline' -ReplacementMethod 'psreadline' -Profile 'none' -Branch 'psreadline-buffer' -SelectionState 'none' -ColdWarm 'cold' -RetryCount 0 -InputLength 6 -ReplacementLength 6 -RangeStart 0 -RangeEnd 6 -ClipboardUsed $false -DurationMs 10 -Timings $timings
+}}
 "#
         );
         std::fs::write(&runner_path, runner).unwrap();
@@ -1485,13 +1536,36 @@ Write-SteplerPerformanceEvent -OperationId 'bridge-test' -Mode pause -Outcome 'C
             .unwrap();
         assert!(status.success());
 
-        let event = std::fs::read_to_string(&log_path).unwrap();
-        assert!(event.contains("\"event\":\"performance_operation_v1\""));
-        assert!(event.contains("\"operation_id\":\"bridge-test\""));
-        assert!(event.contains("\"range\":null"));
-        assert!(event.contains("\"timings_ms\":[]"));
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        let events: Vec<serde_json::Value> = log
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), 4);
+        for (event, environment) in
+            events
+                .iter()
+                .zip(["work-win11", "home-win11", "unlabeled", "custom"])
+        {
+            assert_eq!(event["event"], "performance_operation_v1");
+            assert_eq!(event["operation_id"], "bridge-test");
+            assert_eq!(event["environment_label"], environment);
+            assert!(event["range"].is_null());
+            assert!(event["input_length"].is_null());
+            assert!(event["replacement_length"].is_null());
+            let timings = if matches!(environment, "work-win11" | "home-win11") {
+                serde_json::json!([
+                    {"phase": "capture", "elapsed_ms": 7},
+                    {"phase": "replacement", "elapsed_ms": 3},
+                ])
+            } else {
+                serde_json::json!([])
+            };
+            assert_eq!(event["timings_ms"], timings, "{environment}");
+        }
         assert!(!temp_dir.join("hotkey_incidents.log").exists());
-        assert!(!event.contains("secret user text"));
+        assert!(!log.contains("secret user text"));
 
         let _ = std::fs::remove_dir_all(temp_dir);
     }

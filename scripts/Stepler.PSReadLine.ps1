@@ -181,7 +181,9 @@ function Write-SteplerPerformanceEvent {
             $event.input_length = $null
             $event.replacement_length = $null
             $event.range = $null
-            $event.timings_ms = @()
+            if ($environment -cnotin @('home-win11', 'work-win11')) {
+                $event.timings_ms = @()
+            }
         }
         Add-Content -LiteralPath $logPath -Value ($event | ConvertTo-Json -Compress -Depth 5) -Encoding UTF8
     } catch {

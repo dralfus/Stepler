@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 use stepler_core::{PERFORMANCE_SURFACE_IDS, PERFORMANCE_SURFACE_ID_LEGACY};
 
+use crate::MEASUREMENT_ENVIRONMENTS;
+
 const EVENT_NAME: &str = "performance_operation_v1";
 const WARM_COMPLETED_MINIMUM: usize = 30;
 const COLD_MINIMUM: usize = 5;
-const SUPPORTED_ENVIRONMENTS: [&str; 2] = ["home-win11", "work-win11"];
 const TERMINAL_OUTCOMES: [&str; 4] = ["Completed", "NoChange", "Unsupported", "RolledBackOrFailed"];
 
 pub fn run(args: &[String]) {
@@ -621,7 +622,7 @@ fn parse_record(value: &Value, line: usize) -> Result<Record, SnapshotError> {
     }
     let environment_label = field("environment_label")?;
     if environment_label != "unlabeled"
-        && !SUPPORTED_ENVIRONMENTS.contains(&environment_label.as_str())
+        && !MEASUREMENT_ENVIRONMENTS.contains(&environment_label.as_str())
     {
         return Err(invalid_event(
             line,

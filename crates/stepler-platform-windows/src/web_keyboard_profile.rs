@@ -37,6 +37,7 @@ pub(super) fn web_keyboard_control_prefix(base: &str, profile: WebKeyboardProfil
         match base {
             "web-keyboard-selection" => "web-keyboard-rocket-fast-selection",
             "web-keyboard-line-selection" => "web-keyboard-rocket-fast-line-selection",
+            "web-keyboard-captured-left-selection" => "web-keyboard-rocket-captured-left-selection",
             _ => base,
         }
     } else if web_keyboard_profile_is_fast(profile) {

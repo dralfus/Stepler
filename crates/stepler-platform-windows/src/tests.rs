@@ -1717,6 +1717,30 @@ fn web_keyboard_sticky_line_replacement_preserves_following_line_break() {
 
 #[cfg(windows)]
 #[test]
+fn rocket_search_preserves_profile_on_left_context_retry() {
+    let prefix = web_keyboard_control_prefix(
+        "web-keyboard-captured-left-selection",
+        WebKeyboardProfile::RocketSearch,
+    );
+    assert_eq!(prefix, "web-keyboard-rocket-captured-left-selection");
+    let context = web_keyboard_context(
+        "Chrome_WidgetWin_1",
+        "Chrome_WidgetWin_1",
+        1,
+        2,
+        prefix,
+        "hello ghbdtn\r\n".into(),
+        false,
+    );
+    assert!(web_keyboard_rocket_captured_left_context(
+        &context.control_id
+    ));
+    assert!(web_keyboard_captured_left_context(&context.control_id));
+    assert_eq!(context.text_snapshot, "hello ghbdtn");
+}
+
+#[cfg(windows)]
+#[test]
 fn rocket_active_line_context_does_not_mark_technical_selection_as_user_selection() {
     let context = TextContext {
         app_id: String::from("Chrome_WidgetWin_1/Chrome_RenderWidgetHostHWND"),

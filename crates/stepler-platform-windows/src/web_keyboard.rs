@@ -561,7 +561,10 @@ impl WebKeyboardSelectionMethod {
                             focused_class,
                             foreground,
                             focused,
-                            "web-keyboard-captured-left-selection",
+                            web_keyboard_control_prefix(
+                                "web-keyboard-captured-left-selection",
+                                effective_profile,
+                            ),
                             text,
                             false,
                         );
@@ -757,7 +760,10 @@ impl WebKeyboardSelectionMethod {
                         focused_class,
                         foreground,
                         focused,
-                        "web-keyboard-captured-left-selection",
+                        web_keyboard_control_prefix(
+                            "web-keyboard-captured-left-selection",
+                            effective_profile,
+                        ),
                         text,
                         false,
                     ));
@@ -846,13 +852,10 @@ impl WebKeyboardSelectionMethod {
             let replacement_text =
                 replace_range_text(&context.text_snapshot, plan.range, &plan.replacement_text)
                     .ok_or(PlatformError::PreflightFailed)?;
-            let snapshot = capture_clipboard_text_only()?;
-            restore_clipboard(clipboard_snapshot_from_text(&replacement_text))?;
-            send_key_chord_virtual(&[VK_CONTROL], VK_V);
-            std::thread::sleep(Duration::from_millis(30));
-            let _ = restore_clipboard_text_only(&snapshot);
+            // Electron may read Ctrl+V after the clipboard guard restores the old text.
+            send_unicode_text(&replacement_text)?;
             append_hotkey_signal_log(&format!(
-                "web_keyboard_rocket_active_line_paste expected_len={} replacement_len={}",
+                "web_keyboard_rocket_active_line_unicode expected_len={} replacement_len={}",
                 context.text_snapshot.len(),
                 replacement_text.len()
             ));
@@ -998,12 +1001,18 @@ impl WebKeyboardSelectionMethod {
             let _ = restore_clipboard_text_only(&snapshot);
             select_web_left_context();
             std::thread::sleep(Duration::from_millis(25));
-            restore_clipboard(clipboard_snapshot_from_text(&replacement_text))?;
-            send_key_chord_virtual(&[VK_CONTROL], VK_V);
-            std::thread::sleep(Duration::from_millis(40));
-            let _ = restore_clipboard_text_only(&snapshot);
+            let delivery = if web_keyboard_rocket_captured_left_context(&context.control_id) {
+                send_unicode_text(&replacement_text)?;
+                "unicode"
+            } else {
+                restore_clipboard(clipboard_snapshot_from_text(&replacement_text))?;
+                send_key_chord_virtual(&[VK_CONTROL], VK_V);
+                std::thread::sleep(Duration::from_millis(40));
+                let _ = restore_clipboard_text_only(&snapshot);
+                "paste"
+            };
             append_hotkey_signal_log(&format!(
-                "web_keyboard_captured_left_paste expected_len={} replacement_len={}",
+                "web_keyboard_captured_left_{delivery} expected_len={} replacement_len={}",
                 context.text_snapshot.len(),
                 replacement_text.len()
             ));
@@ -1095,49 +1104,22 @@ impl WebKeyboardSelectionMethod {
         if web_keyboard_fast_context(&context.control_id) && allow_fast_line_apply {
             select_left_utf16_units(expected_selection.encode_utf16().count())?;
             std::thread::sleep(Duration::from_millis(10));
-            if web_keyboard_rocket_fast_context(&context.control_id) {
-                let text_to_send = replacement_text.clone();
-                let snapshot = capture_clipboard_text_only()?;
-                restore_clipboard(clipboard_snapshot_from_text(&text_to_send))?;
-                send_key_chord_virtual(&[VK_CONTROL], VK_V);
-                std::thread::sleep(Duration::from_millis(30));
-                let _ = restore_clipboard_text_only(&snapshot);
-                append_hotkey_signal_log(&format!(
-                    "web_keyboard_rocket_fast_paste expected_len={} replacement_len={}",
-                    expected_selection.len(),
-                    text_to_send.len()
-                ));
+            let text_to_send = if web_keyboard_rocket_fast_context(&context.control_id) {
+                replacement_text
             } else {
-                let selected_prefix_to_preserve = preflight_fast_web_selection(expected_selection)?;
-                let text_to_send = if selected_prefix_to_preserve.is_empty() {
-                    replacement_text.clone()
-                } else {
-                    format!("{selected_prefix_to_preserve}{replacement_text}")
-                };
-                send_unicode_text(&text_to_send)?;
-                append_hotkey_signal_log(&format!(
-                    "web_keyboard_fast_apply expected_len={} replacement_len={}",
-                    expected_selection.len(),
-                    text_to_send.len()
-                ));
-                return Ok(ApplyReplacementResult {
-                    applied: true,
-                    actual_before_text: Some(actual_before),
-                    actual_after_text: Some(text_to_send),
-                    method: MethodId::WebKeyboardSelection.as_str().to_owned(),
-                    retry_count: 0,
-                    timings: Vec::new(),
-                });
-            }
+                let prefix = preflight_fast_web_selection(expected_selection)?;
+                format!("{prefix}{replacement_text}")
+            };
+            send_unicode_text(&text_to_send)?;
             append_hotkey_signal_log(&format!(
                 "web_keyboard_fast_apply expected_len={} replacement_len={}",
                 expected_selection.len(),
-                replacement_text.len()
+                text_to_send.len()
             ));
             return Ok(ApplyReplacementResult {
                 applied: true,
                 actual_before_text: Some(actual_before),
-                actual_after_text: Some(replacement_text),
+                actual_after_text: Some(text_to_send),
                 method: MethodId::WebKeyboardSelection.as_str().to_owned(),
                 retry_count: 0,
                 timings: Vec::new(),
@@ -1588,7 +1570,10 @@ fn normalize_web_keyboard_context_text(control_prefix: &str, text: String) -> St
     if control_prefix == "web-keyboard-confluence-active-line" {
         return text.trim_end_matches(['\r', '\n']).to_owned();
     }
-    if control_prefix != "web-keyboard-captured-left-selection" {
+    if !matches!(
+        control_prefix,
+        "web-keyboard-captured-left-selection" | "web-keyboard-rocket-captured-left-selection"
+    ) {
         return text;
     }
 
@@ -1719,6 +1704,12 @@ pub(super) fn web_keyboard_context_ignores_hidden_list_prefix(
 #[cfg(windows)]
 pub(super) fn web_keyboard_captured_left_context(control_id: &str) -> bool {
     control_id.starts_with("web-keyboard-captured-left-selection:")
+        || web_keyboard_rocket_captured_left_context(control_id)
+}
+
+#[cfg(windows)]
+pub(super) fn web_keyboard_rocket_captured_left_context(control_id: &str) -> bool {
+    control_id.starts_with("web-keyboard-rocket-captured-left-selection:")
 }
 
 #[cfg(windows)]
